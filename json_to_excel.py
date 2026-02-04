@@ -62,8 +62,7 @@ CONTACT_HEADERS = [
 COMPANY_FIELD_MAP = {
     "Name": 0,            # Nom d'Entreprise/Company Name
     "CustID": 2,          # Epicor ID Client
-    "CustomerType": 3,    # Type d'entreprise/Company Type
-    "DescBil_c": 4,       # Secteur D'activité/Activity Sector
+    "DescBil_c": 3,       # Type d'entreprise/Company Type
     "Adresse": 5,         # Adresse/Adress
     "City": 6,            # Ville/City
     "Localisation": 9,    # Localisation/Location
@@ -71,6 +70,9 @@ COMPANY_FIELD_MAP = {
     "Telephone": 12,      # Téléphone/Phone Number
     "Rep": 17,            # Representant/Rep
 }
+
+# Fields that get merged (unique values joined) when duplicate CustIDs exist
+MERGE_FIELDS = {"DescBil_c", "Rep"}
 
 # Maps CustContacts JSON keys to their target Contact header index (0-based)
 CONTACT_FIELD_MAP = {
@@ -138,6 +140,53 @@ def parse_contacts(record):
     return rows
 
 
+def merge_records(records):
+    """Merge multiple JSON records that share the same CustID.
+
+    - For MERGE_FIELDS (DescBil_c, Rep): collect unique values, joined with ' | '
+    - For CustContacts: combine all contacts, deduplicated by email
+    - For all other fields: keep the first non-empty value
+    """
+    if len(records) == 1:
+        return records[0]
+
+    merged = {}
+    merge_collectors = {field: [] for field in MERGE_FIELDS}
+    all_contacts = []
+    seen_contact_emails = set()
+
+    for record in records:
+        # Collect merge-field values
+        for field in MERGE_FIELDS:
+            val = str(record.get(field, "")).strip()
+            if val:
+                merge_collectors[field].append(val)
+
+        # Collect contacts, deduplicate by email
+        for contact_row in parse_contacts(record):
+            email = contact_row[1]  # email is at index 1
+            key = email.lower().strip() if email else None
+            if key and key in seen_contact_emails:
+                continue
+            if key:
+                seen_contact_emails.add(key)
+            all_contacts.append(contact_row)
+
+        # For every other key, keep first non-empty value
+        for key, value in record.items():
+            if key in MERGE_FIELDS or key == "CustContacts":
+                continue
+            if key not in merged or not str(merged[key]).strip():
+                merged[key] = value
+
+    # Write back merged values
+    for field in MERGE_FIELDS:
+        unique = list(dict.fromkeys(merge_collectors[field]))  # preserve order
+        merged[field] = " | ".join(unique)
+
+    return merged, all_contacts
+
+
 def convert(input_path, output_path):
     """Read the JSON file and produce the Excel workbook."""
     logger.info("Reading JSON file: %s", input_path)
@@ -153,6 +202,19 @@ def convert(input_path, output_path):
 
     logger.info("Loaded %d records from JSON.", len(data))
 
+    # --- Group records by CustID (primary key) ---
+    groups = {}
+    for record in data:
+        cust_id = str(record.get("CustID", "")).strip()
+        groups.setdefault(cust_id, []).append(record)
+
+    duplicates = sum(1 for recs in groups.values() if len(recs) > 1)
+    logger.info(
+        "Found %d unique CustIDs (%d with duplicates that will be merged).",
+        len(groups),
+        duplicates,
+    )
+
     wb = Workbook()
 
     # --- Companies sheet ---
@@ -167,14 +229,18 @@ def convert(input_path, output_path):
     company_count = 0
     contact_count = 0
 
-    for record in data:
-        # Company row
-        company_row = build_company_row(record)
+    for cust_id, records in groups.items():
+        if len(records) == 1:
+            record = records[0]
+            company_row = build_company_row(record)
+            contact_rows = parse_contacts(record)
+        else:
+            record, contact_rows = merge_records(records)
+            company_row = build_company_row(record)
+
         ws_companies.append(company_row)
         company_count += 1
 
-        # Contact rows
-        contact_rows = parse_contacts(record)
         for crow in contact_rows:
             ws_contacts.append(crow)
             contact_count += 1
